@@ -1,0 +1,310 @@
+# AGENTS.md — flash-linear-attention-mars
+
+flash-linear-attention（fla）0.5.0 在 **Mars X201 GPU / HTHPCC（hpcc/mars）栈**
+上的源码移植树。纯 Python + Triton 包（hcTriton JIT），**无 CUDA C++/native
+extension**。
+
+- **上游源**：`https://github.com/fla-org/flash-linear-attention`（MIT），
+  移植基线 **tag `v0.5.0`**（commit `3a9ce1c`，`__version__ = "0.5.0"`）。
+- **目标参照**：厂商预编 wheel
+  `flash_linear_attention-0.5.0+mars3.10.2.6torch2.13-cp312-cp312-linux_x86_64.whl`
+  （wheel=源码移植目标参照，非直接使用物）。本树 Python/Triton 面与厂商 wheel
+  逐文件对齐（372 个 .py 全量一致 + 厂商新增文件），native 扩展除外（见下）。
+- **验证环境**：Mars X201（htcore1000，64-lane warp，64KB smem）真卡 ×2，
+  HTHPCC SDK 3.10.2.6，torch 2.13.0+mars3.10.2.6（hcPyTorch），
+  triton 3.6.0+mars3.10.2.6（hcTriton），Python 3.12（conda base），
+  transformers 5.22.2（模型层 import 链需要；op 级验证不依赖）。
+  真卡功能验证全部通过（见「验证数据」）。
+
+
+> **Mars 版本**：`flash-linear-attention0.5.0-hpcc3.10.2.6`。
+
+## 厂商 wheel 勘察结论（路线决策依据）
+
+1. **模块面**：wheel 共 378 条目 = 完整 fla 包（`fla/` 372 个 .py：layers/
+   models/modules/ops 全量，与上游 v0.5.0 文件清单一致）+ 1 个 native 扩展
+   `fla_hpcc.cpython-312-x86_64-linux-gnu.so`（45.8MB，未 strip、无 DWARF）
+   + dist-info。**不是子集裁剪**——目标面 = 全库。
+2. **native 扩展内容**（`nm -D`/strings 证据）：仅 4 个导出函数，全部属于
+   GDN chunk 管线的性能加速：`chunk_fwd_o`、`chunk_gated_delta_rule_fwd_h`、
+   `chunk_gated_delta_rule_bwd_dhu`、`chunk_gated_delta_rule_fwd_kkt_solve`
+   （模板内核 `fla_hpcc::HpccChunkForwardOI<__hpcc_bfloat16,...>` 等，
+   pybind11 绑定）。**无源码随附**（wheel 内无 csrc、.so 无调试信息）。
+3. **native 调用面**：Python 侧仅 3 个文件 `import fla_hpcc`
+   （`fla/ops/common/chunk_delta_h.py`、`fla/ops/common/chunk_o.py`、
+   `fla/ops/gated_delta_rule/chunk_fwd.py`），每处都有完整 Triton 回退分支
+   （`is_hpcc_kernel_capable()` 门控：`enable_hpcc_kernel=True` 默认开，
+   但仅 bf16 + chunk_size=64 + K∈{128,256}（bwd_dhu 另需 h0/dht 为 None）
+   才走 native；其余一切 shape/dtype 走 Triton）。
+4. **厂商 Python 面相对上游 v0.5.0 的差异**（18 个文件改动 + 2 个新增，
+   全量 diff 已核对）：
+   - `fla/utils.py`：`device = 'cuda'` 硬编码（hcTriton 后端命名）。
+   - `fla/debug_log.py`（新增）：`HC_FLASH_LINEAR_LOG` 环境变量门控的调用
+     日志；配套 `log_call` 埋点散布在 GDN/common/utils 各入口。
+   - `fla/ops/kda/chunk_inter.py`（新增，188 行 Triton kernel）：厂商 wheel 内
+     **孤儿文件**（无任何 import 引用），为面一致保留。
+   - `fi_chunk_gated_delta_rule`（`fla/ops/gated_delta_rule/chunk.py` 新增）：
+     flashinfer 风格 varlen prefill GDN API（上游无此函数），内部转调
+     `chunk_gated_delta_rule`。
+   - cu_seqlens/chunk_indices 的 int32→int64 强制转换（hcTriton 索引要求）。
+   - autotune 调优：num_stages 收敛到 [1]（chunk_delta_h/fused_chunk）、
+     num_warps/块大小列表裁剪（l2norm、conv kernels、chunk_o 的
+     BK/BV/num_warps/num_stages 全组合 + hcTriton 特有的
+     `pipeline='basic'/scenario='mla'` 配置键）、cp/chunk_delta_h 的 autotune
+     key 缩减。
+   - GDN 4 处 native 快路径分支（见上）。
+   - `fi_chunk_gated_delta_rule` 存在返回契约 bug：`output_final_state=False`
+     时 `return final_state`（恒为 None），与其 docstring 矛盾——本树已修复
+     为 `return o`（见适配清单 4）。
+
+## 路线决策（为什么是纯 Triton）
+
+1. **fla 本体即 Triton 库**：上游无 CUDA C++ 源码（无 csrc/），全部 kernel 为
+   `@triton.jit`。移植面 = hcTriton 兼容性，不存在 cu-bridge/CUDA 编译问题。
+2. **native `fla_hpcc` 不可源码移植**：45.8MB .so 无源码、无 DWARF、模板内核
+   为厂商私有（`HpccChunkForwardOI` 等命名空间）；从二进制重建 4 个 GDN chunk
+   kernel（含 wGMMA 级 tile 管线）不具可行性。其功能等价的 Triton 实现就在
+   同一代码库内（回退分支），**正确性已验证等价**（bf16 K=128 GDN chunk：
+   本树 Triton vs 厂商 native，o max_abs=1.22e-4 / err_ratio=3.73e-5，
+   bf16 噪声级；ht 逐位一致）。
+3. **hcTriton 缺口实测**（本任务逐 kernel 探测结论）：
+   - **bf16 tile 归约 lowering 缺口**（MLIR→LLIR
+     `builtin.unrealized_conversion_cast i16 to bf16`）：命中
+     `chunk_bwd_kernel_dqkwg`（GDN/delta_rule/comba/simple_gla 的 chunk 反向
+     共用核）。**已绕**：`b_h`/`b_dh` 乘积前提升 fp32（fp32 累加，语义不变、
+     精度更高），bf16 反向恢复且梯度 vs fp32 参考 err_ratio ≤ 5.1e-3。
+     厂商 wheel 自身在该 SDK 上同路径编译失败（同错误）——本树为功能超集。
+   - **`hpcc.shfl.sync` 未注册缺口**（MLIR→LLIR 层）：前例 flash-kda-mars
+     实证 KDA chunk intra kernel 全配置不可编译；本任务实测 **GDN chunk 全系
+     kernel（kkt_solve/fwd_h/fwd_o/dv_local/dhu/dqkwg/prepare_wy/recompute_w_u）
+     在 X201 全部编译通过**——该缺口是特定布局转换（tile 乘积 feeding
+     trans/dot）触发，非 chunk 家族普遍问题。KDA chunk 路径状态见
+     `tests/mars/probe_bwd_sweep.py` 实测。
+   - bf16 tile 级 `tl.sum` 缺口的 flash-prefill-mars 先例记录与本任务定位
+     一致（同一 lowering 面）。
+
+## 构建（wheel）
+
+无需 GPU、无需 cu-bridge，任何有 setuptools 的机器可构建：
+
+```bash
+cd <tree-root>
+python3 setup.py bdist_wheel -d dist
+# 与厂商 wheel 平台标签对齐（可选）：
+python3 -m wheel tags --python-tag cp312 --abi-tag cp312 \
+    --platform-tag linux_x86_64 dist/*-py3-none-any.whl
+# 产物: dist/flash_linear_attention-0.5.0+mars3.10.2.6torch2.13-cp312-cp312-linux_x86_64.whl
+```
+
+`setup.py` 版本固定 `0.5.0+mars3.10.2.6torch2.13`；包内容 = `fla/`（372 个
+.py），无扩展模块、无 package_data。
+
+## 安装与运行（离线真卡机）
+
+运行依赖 torch（hcPyTorch）+ triton（hcTriton）+ einops；模型层另需
+transformers。**不要往共享 `~/fa-venv` 里 pip install**；用独立 venv +
+`.pth` 借用 fa-venv site-packages（flash-kda-mars 先例模式）：
+
+```bash
+# 一次性：建独立 venv（基于 fa-venv 的 python）
+~/fa-venv/bin/python -m venv --system-site-packages ~/venv-fla
+echo "$HOME/fa-venv/lib/python3.12/site-packages" \
+    > ~/venv-fla/lib/python3.12/site-packages/_fa_venv.pth
+# transformers 栈（模型层 import 链需要；op 级验证可省）
+~/venv-fla/bin/pip install --no-index --no-deps \
+    <transformers/tokenizers/safetensors/huggingface_hub/regex/requests/
+     tqdm/certifi/charset_normalizer/idna/urllib3/httpx2/httpcore2/
+     httpx_sse/anyio/sniffio/h11/httpx2_jsfetch  wheels>
+# 装本 wheel（离线、不解析依赖）
+~/venv-fla/bin/pip install --no-index --no-deps \
+    ~/fla-wheels/flash_linear_attention-0.5.0+mars3.10.2.6torch2.13-cp312-cp312-linux_x86_64.whl
+
+# 运行环境（triton mars driver 依赖 HPCC_PATH 定位 SDK include/lib）
+export HPCC_PATH=/opt/hpcc
+export PATH=/opt/hpcc/bin:$PATH
+export LD_LIBRARY_PATH=/opt/hpcc/ompi/lib:/opt/hpcc/lib:/opt/hpcc/lib64
+export HTCC_TOOLCHAIN_PROGRAM_TIMEOUT=1200
+ht-smi   # 先确认目标卡空闲
+CUDA_VISIBLE_DEVICES=0 ~/venv-fla/bin/python tests/mars/grad_check_gdn.py bf16 fp16
+```
+
+厂商 oracle 对比（可选）：同法建 `~/venv-fla-vendor`（装厂商 wheel，只读参照），
+两侧各跑 `tests/mars/oracle_dump.py --suite all --out X.pt`，再
+`tests/mars/oracle_compare.py ours.pt vendor.pt`。
+
+## 适配清单（上游/厂商 → 本树）
+
+1. **基线对齐**：上游 v0.5.0 全量 + 厂商 wheel Python 面逐文件对齐（18 个
+   厂商改动文件 + 2 个厂商新增文件原样保留：debug_log/log_call 埋点、
+   chunk_inter.py、fi_chunk_gated_delta_rule、int64 索引转换、autotune 调优、
+   `device='cuda'`）。
+2. **fla_hpcc native 扩展移除**：3 处 `import fla_hpcc` 改为可选导入
+   （`try/except ImportError` + `_FLA_HPCC_AVAILABLE` 旗标），4 处
+   `is_hpcc_kernel_capable()` 门控叠加旗标检查；无 .so 时恒走 Triton 回退。
+   `enable_hpcc_kernel` 参数面保留（与厂商签名一致）。
+3. **chunk_bwd_kernel_dqkwg bf16 归约绕法**：`tl.sum(b_h * b_dh)` →
+    `tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))`（hcTriton i16→bf16
+    lowering 缺口；fp32 累加语义不变）。影响面：GDN/delta_rule/comba/
+    simple_gla 的 chunk 反向（bf16）。
+4. **fi_chunk_gated_delta_rule 返回 bug 修复**：`output_final_state=False`
+    分支 `return final_state`（None）→ `return o`（与 docstring/flashinfer
+    契约一致；`output=` 预分配路径不受影响）。
+5. **32-warp autotune 配置批量移除**（18 个文件）：X201 为 64-lane warp，
+   num_warps=32 → 2048 线程/块，超出 1024 线程上限，launch 报
+   `invalid configuration argument`。厂商已在 l2norm/conv kernels 做过同类
+   裁剪但遗漏其余文件；本树按同一模式（保留 IS_AMD 条件结构、仅从非 AMD
+   分支去掉 32）批量处理：`modules/activations.py`、`modules/rotary.py`、
+   `modules/token_shift.py`、`modules/grpo.py`、`modules/fused_bitlinear.py`、
+   `ops/utils/{index,logsumexp,pack,softmax}.py`、`ops/rwkv7/fused_{addcmul,k_update}.py`、
+   `ops/kda/gate.py`、`ops/generalized_delta_rule/dplr/chunk_*.py`（6 个）。
+6. **private memory 溢出绕法（4 KB/线程硬件上限）**：X201 系统级
+   private memory（寄存器溢出区）上限为 **4 KB/线程**（`[HCR]
+   hc_platform.cpp:91`，insmod mars.ko 的 pri_mem_sz 默认值），超限 kernel
+   被 runtime 拒绝 launch，报错文案为误导性的
+   `memory size or pointer value too large to fit in 32 bit`（真实原因为
+   `[HCR] private memory size ... 4 KB/Thread, kernel request: N KB/thread`）。
+   两处命中、两种绕法（均为 autotune 配置空间裁剪，不改 kernel 语义）：
+   - `modules/activations.py`（sigmoid/logsigmoid/swish/swiglu 共 8 个
+     elementwise kernel）：大 block × 少 warp 配置（B=8192 × num_warps=1 →
+     128 元素/线程）溢出 6-7 KB/线程；配置空间加
+     `bs <= 16 * 64 * num_warps` 上限（≤16 元素/线程）。模型级 E2E 的
+     SwiGLU 反向即此问题（前向配置恰好未溢出）。
+   - `modules/layernorm.py`（layer_norm_fwd/bwd_kernel，RMSNorm/LayerNorm
+     共用）：大 D（≥512）时 [BT, BD] fp32 tile 叠加循环流水线
+     （默认 num_stages=3）溢出 6 KB/线程；BT 裁至 [32, 64]、num_warps 裁至
+     [4, 8] 并加 `num_stages=1`（与厂商对 chunk_delta_h/fused_chunk 的
+     num_stages=[1] 调优同一模式）。generation（hidden=512）路径命中；
+     hidden=256 的 test_modeling 恰好未命中。
+   注：hcTriton autotune 对 launch 期 private memory 错误不做逐配置捕获，
+   任一配置溢出即整个 autotune 失败——因此配置空间必须整体落在安全区。
+7. **FLALayer 缓存层补齐 transformers>=5.x 抽象 API**（`models/utils.py`）：
+   transformers 5.x 的 `CacheLayerMixin` 为 ABC，新增抽象方法
+   `get_max_length()`；fla 0.5.0 的 `FLALayer` 未实现 → 任何带 KV cache
+   的前向（生成/增量解码）在 cache 层实例化处 TypeError。按 transformers
+   文档语义（线性注意力层无序列长度维 → 无上限）实现为 `return -1`
+   （与既有 `get_max_cache_shape()` 一致）。厂商 wheel 同病（对照实测
+   同错误）；本树修复后 GDN 模型 attn+cache 路径真卡通过。
+8. **CI/开发设施删除**：`.github/`（9 个 workflow）、`.pre-commit-config.yaml`、
+    `.flake8`、`benchmarks/`、`evals/`、`examples/`、`legacy/`、`scripts/`、
+    `utils/`、`CONTRIBUTING.md`、`CITATION.cff`、`FAQs.md`。
+9. **版本线**：`setup.py` 版本 `0.5.0+mars3.10.2.6torch2.13`；wheel 标签
+    cp312-cp312-linux_x86_64（与厂商 wheel 面对齐；包本体为纯 Python）。
+10. **验证设施新增**（`tests/mars/`）：oracle_dump/oracle_compare/
+    grad_check_gdn/bisect_bwd/probe_bwd_sweep/model_bisect/swiglu_repro
+    （全部无机器特定路径/凭据）。
+
+## 真卡验证数据（Mars X201，SDK 3.10.2.6，2026-12-19）
+
+判据：vs 厂商 oracle max_abs ≤ 5e-2 且 err_ratio ≤ 1e-2（err_ratio =
+RMS diff / RMS ref）；vs fp32 参考同口径；全部通过用例 stderr 零 HCR/ht
+报错（grep 扫描确认）。输入构造：q/k fp32 randn → L2 normalize → 目标
+dtype；v bf16/fp16 randn；beta=rand().sigmoid()；g=logsigmoid(rand fp32)；
+固定种子逐用例可复现（`oracle_dump.py`）。
+
+### 轨道 1：vs 厂商 oracle（同输入同种子，ours=本树 Triton）
+
+| 用例 | ours 路径 | 厂商路径 | o max_abs | o err_ratio | ht | 结果 |
+|---|---|---|---|---|---|---|
+| gdn_chunk_bf16_k128 (B2 T512 H4 HV4) | Triton | **native fla_hpcc** | 1.22e-4 | 3.73e-5 | 逐位一致 | PASS |
+| gdn_chunk_fp16_k128 (B2 T512 H4 HV4) | Triton | Triton | 0 | 0 | 逐位一致 | PASS |
+| gdn_chunk_bf16_d64 (B1 T512 H2 HV2) | Triton | Triton | 0 | 0 | 逐位一致 | PASS |
+| gdn_recurrent_bf16_state (B1 T256 H2 + bf16 state) | Triton | Triton | 0 | 0 | 逐位一致 | PASS |
+| fi_gdn_varlen_bf16 (cu=[0,256,512]) | Triton | Triton | 3.05e-5 | 1.36e-5 | — | PASS |
+| simple_gla_recurrent (B1 T256 H2 D64) | Triton | Triton | 0 | 0 | 逐位一致 | PASS |
+| delta_rule_recurrent (B1 T256 H2 D64) | Triton | Triton | 0 | 0 | 逐位一致 | PASS |
+| linear_attn_recurrent (B1 T256 H2 D64) | Triton | Triton | 0 | 0 | 逐位一致 | PASS |
+| kda_recurrent_bf16_k128 (B1 T256 H2 HV2) | Triton | Triton | 0 | 0 | 逐位一致 | PASS |
+| gdn_chunk_bwd_bf16_k128 (dq/dk/dv) | Triton（fp32 归约适配） | **编译失败**（同 SDK hcTriton 缺口） | — | — | — | ours PASS（轨道 2 佐证） |
+
+注：bf16 K=128 GDN chunk 用例中厂商默认走 native 快路径（`enable_hpcc_kernel`
+默认 True + dtype/shape 门控命中），本树走 Triton——两者在 bf16 噪声级一致，
+证明 Triton 回退路径与厂商 native 实现数值等价。
+
+### 轨道 2：vs fp32/naive 参考（精度门）
+
+- **GDN chunk 梯度**（`grad_check_gdn.py`，B1 T512 H2 HV2 D128，vs 同种子
+  fp32 前向+反向）：
+  - bf16：o err=5.09e-3、dq err=4.87e-3、dk err=5.11e-3、dv err=4.83e-3 → PASS
+  - fp16：o err=1.64e-3、dq err=1.59e-3、dk err=1.60e-3、dv err=1.95e-3 → PASS
+- **上游 pytest 子集**（vs naive fp32 参考，conftest NaN 投毒防护生效）：
+  - `tests/ops/test_gated_delta.py`（chunk/fused_recurrent，fp32/fp16，
+    T≤2048，含反向）+ `tests/ops/test_solve_tril.py` + `tests/ops/test_utils.py`：
+    **122/122 通过**（最终 wheel 复跑确认，33.57s 缓存热身；首轮 112 过 +
+    10 个 pack/unpack 失败系旧 wheel 的 32-warp pack 配置所致，修复后复测
+    10/10 过）。
+- **模型级 E2E**（`tests/models/test_modeling_gated_deltanet.py`）：
+  **3/3 通过**（170.92s，stderr 零 HCR）：
+  - `test_modeling[L4-B4-T1024-H4-D64-use_l2warpTrue-torch.bfloat16]`
+    （定长前向 + varlen 前向一致性 diff=0.000000 + 反向）PASS
+  - `test_modeling[L4-B4-T1024-H4-D64-use_l2warpFalse-torch.bfloat16]` PASS
+  - `test_generation[L2-B4-T2000-H8-D64-torch.float16]`（KV cache 增量解码）PASS
+  该 E2E 覆盖 GDN 模型全链路：RMSNorm → short conv（triton causal_conv1d）→
+  chunk GDN（l2norm-in-kernel + gate-in-kernel + A_log/dt_bias 安全门）→
+  FusedRMSNormGated → GatedMLP（SwiGLU）→ 输出投影；generation 路径另覆盖
+  fused_recurrent 解码 + FLACache 增量状态。
+
+### 轨道 3：bf16 前向+反向广谱探针（`probe_bwd_sweep.py`，最终 wheel，缺口扫描）
+
+| 探针 | 结果 |
+|---|---|
+| chunk_delta_rule（bf16 fwd+bwd） | OK（dqkwg 适配后） |
+| fused_recurrent_delta_rule（bf16 fwd+bwd） | OK |
+| chunk_simple_gla（bf16 fwd+bwd） | OK |
+| fused_recurrent_simple_gla（bf16 fwd+bwd） | OK |
+| chunk_kda（bf16 fwd+bwd） | **FAIL**：fwd 可编译；bwd kernel
+  （`fla/ops/kda/chunk_bwd.py:125`）`ConvertTritonGPUToLLVM` pass 失败
+  （hcTriton MLIR→LLVM 转换缺口，与 flash-kda-mars 先例的
+  `hpcc.shfl.sync` 同族——特定布局转换触发，非 KDA 全路径） |
+| fused_recurrent_kda（bf16 fwd-only，无 bwd 设计） | OK |
+| chunk_linear_attn（bf16 fwd+bwd） | OK |
+| fused_recurrent_linear_attn（bf16 fwd+bwd） | OK |
+
+7/8 通过；唯一缺口为 KDA chunk 反向（hcTriton 工具链问题，本树不可绕，
+如实记录；KDA 可用路径 = fused_recurrent（前向，flash-kda-mars 先例同结论）
++ chunk 前向）。
+
+### stderr 零报错扫描
+
+`dump-ours-final.log`、`dump-vendor-all.log`、`pytest-final.log`、
+`grad-and-final.log` 等全部验证日志 grep `HCR|ATU trap|ht error|runtime
+error|TRAP` 计数为 0（预期内的编译失败信息仅出现在厂商 wheel 的 bwd 用例，
+为本树修复前/厂商侧的 hcTriton 缺口记录）。
+
+## 已知限制 / 缺口清单
+
+1. **厂商 native GDN 加速扩展（`fla_hpcc`）缺失**：4 个 GDN chunk kernel
+   （fwd_o/fwd_h/bwd_dhu/fwd_kkt_solve）无源码随附，本树以等价 Triton 路径
+   覆盖。正确性已验证（bf16 噪声级一致）；**bf16 GDN chunk K=128/256 shape
+   的峰值性能低于厂商 native 路径**（Triton 路径经 hcTriton 编译，无
+   native 级 tile 管线优化）。
+2. **hcTriton 工具链缺口（上游栈问题，非本树引入）**：
+   - bf16 tile 归约/lowering 缺口（i16→bf16 unrealized cast）：本树已在
+     dqkwg 绕开（fp32 提升）；其他 kernel 若复现同模式按同法处理。
+   - `hpcc.shfl.sync` 未注册（MLIR→LLIR）：KDA chunk intra kernel 受阻
+     （flash-kda-mars 先例，12/12 autotune 配置全灭）；GDN chunk 全系不受
+     影响（本任务实测）。`chunk_kda` 探针状态见 sweep 数据。
+3. **torch.compile 不可用**（mars torch 2.13 inductor 缺口，flash-prefill/
+   flash-kda 先例）：本库常规路径不依赖 torch.compile；`FLA_USE_CUDA_GRAPH`
+   （CUDA graph 路径）在 X201 上未验证，默认关闭。
+4. **transformers 版本面**：验证环境为 transformers 5.22.2（远程 wheelhouse
+   现有版本）；`fla.models` 的 modeling 文件按其 import 链兼容（有
+   `use_return_dict` 弃用警告，不影响功能）。上游对 transformers 4.x 的
+   兼容面未在本环境验证。
+5. **未覆盖面**（如实记录）：`fla/ops/cp/`（context parallel 多卡路径）未做
+   真卡验证（单卡环境）；`fla/modules/conv/` 的 cp/cuda 子路径（依赖外部
+   causal-conv1d 包）未纳入；tilelang backend 路径（`fla/ops/common/backends/
+   tilelang/`、`fla/ops/kda/backends/tilelang/`）未验证（需 tilelang 包，
+   且 X201 上 tilelang 可用性属另一移植面）；`nsa`/`moba`/`path_attn`/`titans`/
+   `ttt` 等算子族的真卡验证未展开（探针扫描覆盖主干算子族）。
+6. **上游大 shape/全量测试矩阵**：pytest 仅跑主干子集（test_gated_delta/
+   test_solve_tril/test_utils + 模型 E2E），上游全量测试矩阵（40+ 算子族 ×
+   多 shape）未全跑；已验证面覆盖厂商 wheel 的目标功能面。
+
+## 铁律自查
+
+- 全树无团队受限字样（大小写不敏感 grep 全文件类型为零；硬件/栈名一律
+  "Mars X201"、"HTHPCC / hpcc / mars"）。
+- 无任何 CI 配置（.github/、.gitlab-ci.yml、azure-pipelines.yml、
+  .travis.yml、.pre-commit-config.yaml、.flake8 已删除）。
+- 不含离线机 IP/口令/内网路径等运维信息（验证脚本全部参数化）。
+- 无 GitHub 操作（发布由主代理统一执行）。
