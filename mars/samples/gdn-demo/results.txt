@@ -1,0 +1,20 @@
+# gdn-demo 真机运行结果记录（一次真机运行的真实输出）
+#
+# 日期：2026-12-24（功能测试收尾轮）
+# 环境：Mars GPU 真卡（GPU1，CUDA_VISIBLE_DEVICES=1，flock 排队纪律），
+#       HTHPCC SDK /opt/hpcc，venv：~/venv-fla
+#       （torch hcPyTorch 2.13.1，triton hcTriton 3.6.0，transformers 5.22.2）
+# 命令：CUDA_VISIBLE_DEVICES=1 ~/venv-fla/bin/python mars/samples/gdn-demo/gdn_demo.py
+#       （HPCC_PATH=/opt/hpcc 由脚本内 os.environ.setdefault 先行 export）
+# 退出码：0（[demo] ALL OK）
+# 说明：首行 `warn(` 与次行 deprecation 警告为 transformers 5.22.2 环境噪音
+#       （use_return_dict 弃用提示，fla.models 兼容面已知，不影响功能），
+#       非测试失败；内核缓存已热身（Triton cache 在位），无 JIT 长编译。
+#
+--- 以下为逐字运行输出（stdout+stderr 合并） ---
+  warn(
+[transformers] `use_return_dict` is deprecated! Use `return_dict` instead!
+[op] chunk_gated_delta_rule: o=(2, 512, 4, 128) ht=(2, 4, 128, 128) finite=True
+[model] forward: logits=(1, 32, 256) finite=True
+[model] generate: (1, 40) finite=True
+[demo] ALL OK
