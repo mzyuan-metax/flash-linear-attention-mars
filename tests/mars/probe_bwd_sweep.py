@@ -4,7 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 """bf16 forward+backward probe sweep across linear-attention op families.
 
-Maps which op paths compile and run on hcTriton/Mars X201 in bf16, for the
+Maps which op paths compile and run on hcTriton/Mars GPU in bf16, for the
 porting gap report. Each probe is independent; failures are reported, not
 raised.
 

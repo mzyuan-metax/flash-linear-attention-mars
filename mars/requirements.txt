@@ -1,0 +1,17 @@
+# flash-linear-attention-mars 运行/测试依赖（单一事实源，精确版本）。
+# 目标栈：HTHPCC SDK 3.10.2.6；torch/triton 为该栈平台构建（hcPyTorch/hcTriton）。
+# 离线真机安装：bash mars/scripts/install_deps.sh（wheelhouse 离线口径）。
+#
+# --- 核心运行依赖 ---
+torch==2.13.1+torch2.13.1.hpcc3.10.2.6
+triton==3.6.0+mars3.10.2.6
+einops==0.8.2
+numpy==2.5.5
+#
+# --- 模型层依赖（fla.models import 链；op 级验证可省）---
+transformers==5.22.2
+tokenizers==0.23.3
+safetensors==0.8.0
+#
+# --- 测试依赖 ---
+pytest==9.2.0

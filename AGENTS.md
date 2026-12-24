@@ -1,6 +1,6 @@
 # AGENTS.md — flash-linear-attention-mars
 
-flash-linear-attention（fla）0.5.0 在 **Mars X201 GPU / HTHPCC（hpcc/mars）栈**
+flash-linear-attention（fla）0.5.0 在 **Mars GPU / HTHPCC（hpcc/mars）栈**
 上的源码移植树。纯 Python + Triton 包（hcTriton JIT），**无 CUDA C++/native
 extension**。
 
@@ -10,8 +10,9 @@ extension**。
   `flash_linear_attention-0.5.0+mars3.10.2.6torch2.13-cp312-cp312-linux_x86_64.whl`
   （wheel=源码移植目标参照，非直接使用物）。本树 Python/Triton 面与厂商 wheel
   逐文件对齐（372 个 .py 全量一致 + 厂商新增文件），native 扩展除外（见下）。
-- **验证环境**：Mars X201（htcore1000，64-lane warp，64KB smem）真卡 ×2，
-  HTHPCC SDK 3.10.2.6，torch 2.13.0+mars3.10.2.6（hcPyTorch），
+- **验证环境**：Mars GPU（htcore1000，64-lane warp，64KB smem）真卡 ×2，
+  HTHPCC SDK 3.10.2.6，torch 2.13.1+torch2.13.1.hpcc3.10.2.6（hcPyTorch；
+  12-19 批次为 2.13.0+mars3.10.2.6，环境已升级，功能面无差异），
   triton 3.6.0+mars3.10.2.6（hcTriton），Python 3.12（conda base），
   transformers 5.22.2（模型层 import 链需要；op 级验证不依赖）。
   真卡功能验证全部通过（见「验证数据」）。
@@ -77,7 +78,7 @@ extension**。
    - **`hpcc.shfl.sync` 未注册缺口**（MLIR→LLIR 层）：前例 flash-kda-mars
      实证 KDA chunk intra kernel 全配置不可编译；本任务实测 **GDN chunk 全系
      kernel（kkt_solve/fwd_h/fwd_o/dv_local/dhu/dqkwg/prepare_wy/recompute_w_u）
-     在 X201 全部编译通过**——该缺口是特定布局转换（tile 乘积 feeding
+     在 Mars GPU 全部编译通过**——该缺口是特定布局转换（tile 乘积 feeding
      trans/dot）触发，非 chunk 家族普遍问题。KDA chunk 路径状态见
      `tests/mars/probe_bwd_sweep.py` 实测。
    - bf16 tile 级 `tl.sum` 缺口的 flash-prefill-mars 先例记录与本任务定位
@@ -149,7 +150,7 @@ CUDA_VISIBLE_DEVICES=0 ~/venv-fla/bin/python tests/mars/grad_check_gdn.py bf16 f
 4. **fi_chunk_gated_delta_rule 返回 bug 修复**：`output_final_state=False`
     分支 `return final_state`（None）→ `return o`（与 docstring/flashinfer
     契约一致；`output=` 预分配路径不受影响）。
-5. **32-warp autotune 配置批量移除**（18 个文件）：X201 为 64-lane warp，
+5. **32-warp autotune 配置批量移除**（18 个文件）：Mars GPU 为 64-lane warp，
    num_warps=32 → 2048 线程/块，超出 1024 线程上限，launch 报
    `invalid configuration argument`。厂商已在 l2norm/conv kernels 做过同类
    裁剪但遗漏其余文件；本树按同一模式（保留 IS_AMD 条件结构、仅从非 AMD
@@ -157,7 +158,7 @@ CUDA_VISIBLE_DEVICES=0 ~/venv-fla/bin/python tests/mars/grad_check_gdn.py bf16 f
    `modules/token_shift.py`、`modules/grpo.py`、`modules/fused_bitlinear.py`、
    `ops/utils/{index,logsumexp,pack,softmax}.py`、`ops/rwkv7/fused_{addcmul,k_update}.py`、
    `ops/kda/gate.py`、`ops/generalized_delta_rule/dplr/chunk_*.py`（6 个）。
-6. **private memory 溢出绕法（4 KB/线程硬件上限）**：X201 系统级
+6. **private memory 溢出绕法（4 KB/线程硬件上限）**：Mars GPU 系统级
    private memory（寄存器溢出区）上限为 **4 KB/线程**（`[HCR]
    hc_platform.cpp:91`，insmod mars.ko 的 pri_mem_sz 默认值），超限 kernel
    被 runtime 拒绝 launch，报错文案为误导性的
@@ -192,8 +193,26 @@ CUDA_VISIBLE_DEVICES=0 ~/venv-fla/bin/python tests/mars/grad_check_gdn.py bf16 f
 10. **验证设施新增**（`tests/mars/`）：oracle_dump/oracle_compare/
     grad_check_gdn/bisect_bwd/probe_bwd_sweep/model_bisect/swiglu_repro
     （全部无机器特定路径/凭据）。
+11. **STATIC_WARPS=32→16 修复**（2026-12-24 功能测试轮，转支持）：
+    `modules/fused_kl_div.py`、`modules/fused_linear_cross_entropy.py` 硬编码
+    `STATIC_WARPS = 32`（非 AMD 分支）——与第 5 项同族（64-lane warp 下
+    32×64=2048 线程 > 1024 上限，launch 报 `invalid configuration argument`），
+    但这两处是**常量而非 autotune 列表**，未被第 5 项的批量扫描覆盖。
+    修复为 `STATIC_WARPS = 16` 后两模块真卡前向+反向通过（api 契约套件复跑
+    37/0）。教训：32-warp 排查需同时扫 autotune 配置列表与 STATIC_WARPS 常量。
+12. **mars/tests 功能测试设施新增**（2026-12-24 功能测试轮）：
+    `mars/tests/test_ops_numeric.py`（32 算子族 + 通用原语数值对拍，
+    vs 包内 naive torch 参考/跨实现参考，float64 err_ratio 度量，
+    四态记录 PASS/FAIL/EXPECTED_FAIL/GAP/SKIP）、
+    `mars/tests/test_api_contract.py`（255 符号 API 面契约 + 模块/层 GPU 冒烟 +
+    GDN 模型 E2E）、`mars/tests/test_gating_fallback.py`（native 门控决策表 +
+    Triton 回退等价性）、`mars/tests/run_all.sh`（一键）、
+    `mars/tests/run_upstream.sh`（上游 pytest 矩阵，逐文件超时隔离）、
+    `mars/tests/vendor_compare.sh`（厂商 wheel 对照包装）。
+    全部脚本文件头自动 export HPCC_PATH（先于 import torch），无机器特定
+    路径/凭据。
 
-## 真卡验证数据（Mars X201，SDK 3.10.2.6，2026-12-19）
+## 真卡验证数据（Mars GPU，SDK 3.10.2.6，2026-12-19）
 
 判据：vs 厂商 oracle max_abs ≤ 5e-2 且 err_ratio ≤ 1e-2（err_ratio =
 RMS diff / RMS ref）；vs fp32 参考同口径；全部通过用例 stderr 零 HCR/ht
@@ -270,6 +289,65 @@ dtype；v bf16/fp16 randn；beta=rand().sigmoid()；g=logsigmoid(rand fp32)；
 error|TRAP` 计数为 0（预期内的编译失败信息仅出现在厂商 wheel 的 bwd 用例，
 为本树修复前/厂商侧的 hcTriton 缺口记录）。
 
+## 功能测试轮（Mars GPU，SDK 3.10.2.6，2026-12-24）
+
+环境同 12-19 批次（torch 已升级 2.13.1+torch2.13.1.hpcc3.10.2.6，功能面无
+差异）。测试代码 `mars/tests/`（一键 `bash mars/tests/run_all.sh`），判据：
+vs 包内 naive torch 参考（或跨实现参考）err_ratio = RMS(diff)/RMS(ref)
+（**float64 度量**——随机低秩输入可发散到 1e24 级，fp32 范数会溢出），
+分 dtype 阈值 fp32 5e-3 / fp16 1.5e-2 / bf16 2.5e-2（反向放宽）。
+状态四态：PASS / FAIL / EXPECTED_FAIL（已知编译器缺口常驻用例）/ GAP
+（编译器/硬件缺口，不计失败）/ SKIP（依赖/契约受阻）。
+
+### 套件结果（最终 wheel：含 STATIC_WARPS 修复，真机重建重装机）
+
+| 套件 | 结果 | 说明 |
+|---|---|---|
+| `test_ops_numeric.py` | **111 PASS / 0 FAIL / 1 EXPECTED_FAIL / 6 GAP / 5 SKIP**（17.4s，缓存热身） | 32 算子族 + 通用原语；EXPECTED_FAIL=KDA chunk 反向（hcTriton PassManager 缺口，常驻用例）；GAP=simple_gla parallel fp32 smem、chunk_dplr fp32/fp16 与 chunk_rwkv7 fp32/bf16 shfl.sync、chunk_log_linear fp32 PassManager |
+| `test_api_contract.py` | **37 PASS / 0 FAIL / 2 GAP** | 255 符号契约全过；GAP=RWKV6/RWKV7 层实例化（平台 torch 缺 LAPACK）；GDN 模型 E2E（forward+generate）PASS |
+| `test_gating_fallback.py` | **10 PASS / 0 FAIL** | 门控决策表全对：bf16 K=128 chunk64 正例命中 3 个 native 入口（kkt_solve/fwd_h/fwd_o）；fp16/K=64/chunk_size=32/enable_hpcc_kernel=False/h0 非空负例全落 Triton；`_FLA_HPCC_AVAILABLE=False` 三处确认；native 触发 shape 上 enable_hpcc_kernel 开/关输出逐位一致（Triton 回退等价） |
+
+关键数值样例（vs naive fp32 参考）：GDN chunk fp32 o err 1.5e-3 / ht 7.6e-4；
+GDN recurrent fp16 o 2.1e-4、bf16 o 1.6e-3；GDN 反向 bf16 dq/dk/dv ≤ 5.5e-3、
+fp16 ≤ 1.95e-3；varlen fi vs chunk 逐位一致（0.0）；native 触发 shape bf16 vs
+fp32 o 3.3e-3。
+
+### 新发现（本轮取证，入 mars/docs/KNOWN-ISSUES.md）
+
+1. **STATIC_WARPS=32 残留**（FusedKLDivLoss / FusedLinearCrossEntropyLoss）
+   → 修复转支持（适配清单 11）。
+2. **`hpcc.shfl.sync` 缺口新命中面**：`chunk_dplr_delta_rule`（fp32/fp16）与
+   `chunk_rwkv7`（fp32/bf16）——此前仅 KDA chunk intra 有先例；两族
+   recurrent 路径不受影响。
+3. **`chunk_log_linear_attn` PassManager 缺口**：`TritonGPUReduceDataDuplication`
+   pass 失败（fp32/fp16 均命中）；包内 naive 参考可用。
+4. **外部 flash-attn 依赖面**：`parallel_moba`（调用契约不匹配，ValueError
+   expected 4）与 `deltaformer_attn`（ImportError 未安装）——两族 Triton 路径
+   受阻于外部依赖，非本树 kernel 问题。
+5. **RWKV6/RWKV7 层初始化缺 LAPACK**：`torch.geqrf` 不可用（平台 torch 构建）；
+   算子层不受影响。
+6. **`mean_pooling` 上游包装缺陷**：`MeanPoolingFunction.apply` 参数计数
+   不匹配（ValueError expected 4 got 3）。
+7. **公共 API kwargs 不转发**：`chunk_gated_delta_rule` 的 `**kwargs` 吞掉
+   `chunk_size`/`enable_hpcc_kernel`，门控内部调用恒见默认值（本树无 native
+   扩展，功能无影响；门控行为测试改直调内部函数）。
+8. **KDA g 形状契约**：g 为逐维 `[B,T,HV,K]`（naive 参考与 chunk 断言一致）；
+   fused_recurrent 对 `[B,T,HV]` 的宽容路径不保证语义——测试统一用 `[B,T,HV,K]`。
+9. **fused_mul_recurrent_rwkv7 的 `a` 参数实为 a_scale**（上游契约：kk 与
+   a_scale 分传，内部合成 a=-kk、b=kk·a_scale）；且其 `scale` 默认 1.0 而
+   dplr 默认 K^-0.5——对拍必须双传 scale（上游 test_rwkv7 同口径）。
+
+### 测试覆盖明细（§5A）
+
+- 算子覆盖率清单（四态 + 转支持记录）：`mars/reports/ops-coverage.md`
+  （**29/32 族 = 90.6%**；范围外：cp 多卡 / tilelang 后端）。
+- 函数 API 覆盖率清单：`mars/reports/api-coverage.md`
+  （**253/255 符号 = 99.2%**；不支持 2 项 = RWKV6/7 层 LAPACK）。
+- 逐项明细文档：`mars/docs/`（PORT-HISTORY / KNOWN-ISSUES / PORT-DIFF /
+  UPSTREAM-TRACK）；测试脚本用法：`mars/QUICK_START.md` 第 3 节。
+- 复现入口：`bash mars/tests/run_all.sh`（三套件）；
+  `bash mars/tests/run_upstream.sh`（上游 pytest 矩阵，逐文件超时隔离）。
+
 ## 已知限制 / 缺口清单
 
 1. **厂商 native GDN 加速扩展（`fla_hpcc`）缺失**：4 个 GDN chunk kernel
@@ -282,28 +360,52 @@ error|TRAP` 计数为 0（预期内的编译失败信息仅出现在厂商 wheel
      dqkwg 绕开（fp32 提升）；其他 kernel 若复现同模式按同法处理。
    - `hpcc.shfl.sync` 未注册（MLIR→LLIR）：KDA chunk intra kernel 受阻
      （flash-kda-mars 先例，12/12 autotune 配置全灭）；GDN chunk 全系不受
-     影响（本任务实测）。`chunk_kda` 探针状态见 sweep 数据。
+     影响（本任务实测）。**2026-12-24 功能测试轮新命中**：
+     `chunk_dplr_delta_rule`（fp32/fp16）与 `chunk_rwkv7`（fp32/bf16）——
+     两族 recurrent 路径不受影响。`chunk_kda` 探针状态见 sweep 数据。
+   - `TritonGPUReduceDataDuplication` pass 缺口（2026-12-24 新发现）：
+     `chunk_log_linear_attn` fp32/fp16 均编译失败（PassManager::run
+     failed）；包内 naive 参考可用。
+   - KDA chunk 反向（`fla/ops/kda/chunk_bwd.py` ConvertTritonGPUToLLVM）：
+     12-19 已记录，2026-12-24 复确认（EXPECTED_FAIL 常驻用例）。
 3. **torch.compile 不可用**（mars torch 2.13 inductor 缺口，flash-prefill/
    flash-kda 先例）：本库常规路径不依赖 torch.compile；`FLA_USE_CUDA_GRAPH`
-   （CUDA graph 路径）在 X201 上未验证，默认关闭。
+   （CUDA graph 路径）在 Mars GPU 上未验证，默认关闭。
 4. **transformers 版本面**：验证环境为 transformers 5.22.2（远程 wheelhouse
    现有版本）；`fla.models` 的 modeling 文件按其 import 链兼容（有
    `use_return_dict` 弃用警告，不影响功能）。上游对 transformers 4.x 的
    兼容面未在本环境验证。
-5. **未覆盖面**（如实记录）：`fla/ops/cp/`（context parallel 多卡路径）未做
-   真卡验证（单卡环境）；`fla/modules/conv/` 的 cp/cuda 子路径（依赖外部
-   causal-conv1d 包）未纳入；tilelang backend 路径（`fla/ops/common/backends/
-   tilelang/`、`fla/ops/kda/backends/tilelang/`）未验证（需 tilelang 包，
-   且 X201 上 tilelang 可用性属另一移植面）；`nsa`/`moba`/`path_attn`/`titans`/
-   `ttt` 等算子族的真卡验证未展开（探针扫描覆盖主干算子族）。
-6. **上游大 shape/全量测试矩阵**：pytest 仅跑主干子集（test_gated_delta/
-   test_solve_tril/test_utils + 模型 E2E），上游全量测试矩阵（40+ 算子族 ×
-   多 shape）未全跑；已验证面覆盖厂商 wheel 的目标功能面。
+5. **未覆盖面（如实记录，2026-12-24 更新）**：`fla/ops/cp/`（context parallel
+   多卡路径）未做真卡验证（单卡环境）；`fla/modules/conv/` 的 cp/cuda 子路径
+   （依赖外部 causal-conv1d 包）未纳入；tilelang backend 路径
+   （`fla/ops/common/backends/tilelang/`、`fla/ops/kda/backends/tilelang/`）
+   未验证（需 tilelang 包，且 Mars GPU 上 tilelang 可用性属另一移植面）。
+   2026-12-24 功能测试轮后 `nsa`/`path_attn`/`titans`/`ttt`/`forgetting`/
+   `deltaformer` 等已纳入聚焦套件（nsa/path_attn/forgetting 数值对拍或冒烟
+   通过；titans/ttt 冒烟/跨实现；deltaformer 受阻外部 flash-attn 依赖）；
+   `moba` 同样受阻外部 flash-attn 调用契约。
+6. **上游大 shape/全量测试矩阵**：pytest 主干子集（test_gated_delta/
+   test_solve_tril/test_utils + 模型 E2E，12-19）+ 2026-12-24 有界子集矩阵
+   （`mars/tests/run_upstream.sh`，14 文件逐文件超时隔离）；上游全量测试矩阵
+   （40+ 算子族 × 多 shape）未全跑；已验证面覆盖厂商 wheel 的目标功能面。
+7. **外部 flash-attn 依赖面**（2026-12-24）：`parallel_moba` 与
+   `deltaformer_attn` 转调外部 flash-attn 包——前者与真机安装的 flash-attn
+   调用契约不匹配（ValueError expected 4），后者环境未安装（ImportError）。
+   两族非本树 Triton kernel 问题；需匹配版 flash-attn 环境解锁。
+8. **RWKV6/RWKV7 层初始化缺 LAPACK**（2026-12-24）：平台 torch 构建无
+   LAPACK，`torch.geqrf` 不可用 → 层实例化（正交初始化路径）失败；
+   算子层 `fused_recurrent_rwkv6/7`、`chunk_rwkv6/7` 不受影响。
+9. **`mean_pooling` 上游包装缺陷**（2026-12-24）：`MeanPoolingFunction.apply`
+   参数计数不匹配（ValueError expected 4 got 3）；池化需求用 torch 原语。
+10. **公共 API 门控参数不转发**（2026-12-24）：`chunk_gated_delta_rule` 等
+    公共入口的 `**kwargs` 吞掉 `chunk_size`/`enable_hpcc_kernel`（门控内部
+    调用恒见默认值）。本树无 native 扩展，功能无影响；门控行为测试直调
+    内部函数（`chunk_fwd_o`/`chunk_gated_delta_rule_fwd_intra` 等暴露参数）。
 
 ## 铁律自查
 
 - 全树无团队受限字样（大小写不敏感 grep 全文件类型为零；硬件/栈名一律
-  "Mars X201"、"HTHPCC / hpcc / mars"）。
+  "Mars GPU"、"HTHPCC / hpcc / mars"）。
 - 无任何 CI 配置（.github/、.gitlab-ci.yml、azure-pipelines.yml、
   .travis.yml、.pre-commit-config.yaml、.flake8 已删除）。
 - 不含离线机 IP/口令/内网路径等运维信息（验证脚本全部参数化）。
