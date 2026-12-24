@@ -32,7 +32,9 @@ except (ImportError, AttributeError):
 # However, setting limit as 65536 as in LayerNorm tutorial is faster because of less register spilling
 # The optimal maximum block size depends on your hardware, your kernel, and your dtype
 MAX_FUSED_SIZE = 65536 // 2
-STATIC_WARPS = 32 if not IS_AMD else 16
+# 64-lane warp hardware caps a block at 1024 threads: 32 warps would need
+# 2048 threads and fail launch with "invalid configuration argument".
+STATIC_WARPS = 16
 
 
 @triton.heuristics({
