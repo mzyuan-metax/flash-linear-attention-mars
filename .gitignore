@@ -6,6 +6,9 @@ data
 
 # bash scripts
 *.sh
+# mars port: keep mars test/build scripts (upstream rule ignores all *.sh)
+!mars/tests/*.sh
+!mars/scripts/*.sh
 
 # docs
 docs/_build
