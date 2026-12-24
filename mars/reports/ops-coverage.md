@@ -83,6 +83,77 @@
 | tilelang 后端（fla/ops/common/backends/tilelang/、fla/ops/kda/backends/tilelang/） | 依赖约束：需 tilelang 包（wheelhouse 无）；且 tilelang 在 Mars GPU 的可用性属另一移植面 |
 | fused_chunk_delta_rule / fused_chunk_gla 等 fused_chunk 变体 | 上游弃用：chunk 变体抛 NotImplementedError（上游有意移除，保留上游行为） |
 
+## 上游 pytest 矩阵（补充轨道，2026-12-24 真机实测）
+
+> 定位：聚焦套件（vs 包内 naive 参考、分 dtype 阈值）之外的**补充轨道**——上游
+> tests/ops/ 14 文件有界子集（vs naive fp32 参考、逐用例容差更严），逐文件超时
+> 隔离（`mars/tests/run_upstream.sh` + `TEST_FILES`）。目的：暴露聚焦套件未覆盖面
+> （fp16 chunk 路径全形状、varlen、更多 shape 组合）。**不重排既有四态清单**；
+> 本轨道新发现单列「待深挖」，不直接改写支持/不支持清单。
+
+复现（真机 GPU1 + flock；首跑含 2.13.1 线缓存再热身成本，大文件 ~10-27 min）：
+
+```bash
+# 真机：14 文件子集（run_all.sh --upstream 同款清单），逐文件 1800s 超时
+CUDA_VISIBLE_DEVICES=1 PYTHON=~/venv-fla/bin/python PER_FILE_TIMEOUT=1800 \
+  TEST_FILES="tests/ops/test_gated_delta.py tests/ops/test_delta.py \
+tests/ops/test_simple_gla.py tests/ops/test_gla.py tests/ops/test_linear_attn.py \
+tests/ops/test_retention.py tests/ops/test_rwkv6.py tests/ops/test_kda.py \
+tests/ops/test_comba.py tests/ops/test_hgrn.py tests/ops/test_gsa.py \
+tests/ops/test_solve_tril.py tests/ops/test_utils.py tests/ops/test_index.py" \
+  bash mars/tests/run_upstream.sh
+```
+
+### 矩阵结果（14 文件 × 通过数；2026-12-24 真机，SDK 3.10.2.6 线）
+
+| # | 上游测试文件 | 结果 | 耗时 | 备注 |
+|---|---|---|---|---|
+| 1 | test_gated_delta | **62 passed**（退出段错误，见下注） | 14:39 | 用例全过；进程退出阶段 segfault（teardown），12-19 批次日志无此现象 |
+| 2 | test_delta | **10 passed** | 11:30 | — |
+| 3 | test_simple_gla | 35 passed / **7 failed** / 4 skipped | 11:58 | 失败全 fp16：6 = chunk bwd dq NaN，1 = D100 varlen fwd o NaN |
+| 4 | test_gla | 17 passed / **5 failed** | 9:12 | 失败全 fp16：bwd dk err 1.6-5.2% + 个别 fwd o err（最高 7.2%）/ D100 varlen |
+| 5 | test_linear_attn | 18 passed / **6 failed** | 5:01 | 5 = fp16 chunk bwd dq NaN；1 = **fp32** normalize split-resume o 不一致（新） |
+| 6 | test_retention | 17 passed / **7 failed** | 10:40 | 失败全 fp16：chunk bwd dq err ratio 2.1-8.5%（> 0.5% 容差；fwd o/ht 过） |
+| 7 | test_rwkv6 | 6 passed / **4 failed** | 12:36 | 失败全 fp16：bwd dq 2.0% + dk 发散（ref≈0，ratio inf）+ 个别 fwd o 2.2% |
+| 8 | test_kda | 55 passed / **8 failed** / 6 skipped | 26:37 | 8 失败全 fp16 chunk/varlen = **已知 KDA chunk bwd 编译缺口**（hcTriton MLIR→LLVM，日志 14 处 pass 错误；与不支持清单 #4 一致） |
+| 9 | test_comba | **23 passed** | 4:39 | — |
+| 10 | test_hgrn | **13 passed** | 2:05 | — |
+| 11 | test_gsa | 18 passed / **3 failed** / 5 skipped | 6:47 | 失败全 fp16 **chunk 前向**：1 = o NaN，2 = o err 4.5%（新） |
+| 12 | test_solve_tril | **10 passed** | 1:38 | — |
+| 13 | test_utils | **50 passed** | 14:21 | — |
+| 14 | test_index | **37 passed** | 0:00.12 | — |
+
+**合计：371 passed / 40 failed / 15 skipped**；文件级 7 个全过（delta/comba/hgrn/
+solve_tril/utils/index + gated_delta 用例全过但退出段错误）。
+
+### 失败定性（本轮新发现，待深挖——不改写既有四态清单）
+
+1. **fp16 chunk 路径数值缺口（主模式，跨 6 族）**：simple_gla/gla/linear_attn/
+   retention/rwkv6/gsa 的 fp16 chunk（含 varlen）前向和/或反向超容差或 NaN——
+   表现因族而异：bwd dq/dk NaN（simple_gla/gla/linear_attn）、bwd err ratio
+   2-8.5% 超容差（retention/rwkv6）、fwd o NaN/4.5-7.2%（gsa/gla 个别/rwkv6 个别）。
+   **fp32/bf16 同形状全过**（含本矩阵 fp32 用例与聚焦套件）→ fp16 特有
+   （范围/精度）。聚焦套件对这几族的 fp16 结论仅覆盖其已测范围（如 retention 的
+   「fp16 err ≤ 1.5e-3」为 fwd/跨实现对拍口径，不含 chunk bwd dq 全形状）——
+   与本矩阵不矛盾，是覆盖面差异。**待深挖**：fp16 中间量范围（65504 上限）/
+   kernel 配置；conftest NaN 投毒防护在位（NaN 或为未写入缓冲读出，机制待辨）。
+2. **D100（非 2 幂 head dim）varlen fp16**：simple_gla/gla/rwkv6 的 D100 varlen
+   用例失败（o NaN 或超容差）——非 2 幂 head dim padding 路径 fp16 面。
+3. **linear_attn fp32 normalize split-resume 不一致**（1 例）：normalize=True 下
+   chunk 路径两段 split + initial_state 续跑与整段跑 o 不一致（fp32，非精度噪声）
+   ——split-resume 状态传递路径疑点，待深挖。
+4. **KDA chunk bwd 编译缺口（8 例）**：已知缺口（不支持清单 #4），上游矩阵复确认；
+   KDA 可用路径不变（chunk 前向 + fused_recurrent）。
+5. **test_gated_delta 退出段错误**：62/62 用例通过后进程 teardown 阶段 segfault
+   （12-19 批次同文件日志退出干净；torch 升级 2.13.1 后新现象，疑 hcTriton/torch
+   上下文清理）——用例结果有效，单列观察。
+
+### 与聚焦套件覆盖率结论的关系
+
+矩阵**不改变** 29/32 算子族覆盖率结论（聚焦套件口径：fp32/bf16 主面 + 通用原语）；
+新发现集中为 **fp16 chunk 路径待深挖缺口面**（模式 1-3）+ 已知缺口复确认（模式 4）。
+fp16 全形状反向若要纳入支持面，需专项深挖后按 §5A 转支持机制回写本清单。
+
 ## 复现
 
 ```bash
