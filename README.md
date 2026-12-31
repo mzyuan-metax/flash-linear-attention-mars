@@ -1,108 +1,179 @@
 # flash-linear-attention-mars
 
-## 概述
+[中文版](README_CN.md)
 
-flash-linear-attention（fla）是基于 Triton 的因果线性注意力算子库：覆盖 gated delta
-rule、delta rule、GLA、KDA、linear attention、RetNet、RWKV 等 40+ 算子族，并提供
-`fla.layers` PyTorch 层与 `fla.models` HuggingFace 风格模型实现。本仓库是其
-Mars HTHPCC（hpcc）源码移植版：纯 Python + Triton 包（hcTriton JIT 编译，无 native
-扩展），保持上游算法与接口，并已在真实 Mars GPU 上完成编译与功能验证。
+## 1. Overview
 
-> 上游源：[fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)（MIT）。
-> 版本线与发布标识见 tags 与 [AGENTS.md](AGENTS.md)。
+flash-linear-attention (fla) is a Triton-based causal linear attention operator
+library covering 40+ families (gated delta rule, delta rule, GLA, KDA, linear
+attention, RetNet, RWKV) with `fla.layers` PyTorch layers and `fla.models`
+HuggingFace-style models. This repository is its Mars HTHPCC source port: pure
+Python + Triton (hcTriton JIT, no native extension), keeping upstream algorithms
+and interfaces, verified on real Mars GPUs.
 
-## 特性
+> Upstream: [fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (MIT).
 
-**支持**：
-- 上游全量算子面（纯 Triton，hcTriton JIT）：gated delta rule（GDN）、delta rule、
-  simple_gla、linear attention、KDA、RetNet、RWKV 等算子族的 chunk 与 fused_recurrent
-  路径（真卡探针扫描覆盖主干算子族）
-- varlen 路径（含 flashinfer 风格 `fi_chunk_gated_delta_rule` varlen prefill API，
-  返回契约 bug 已修复）
-- `fla.layers` / `fla.models`：GDN 模型全链路真卡 E2E 通过（RMSNorm → short conv →
-  chunk GDN → FusedRMSNormGated → GatedMLP → 输出投影；generation 路径含 KV cache
-  增量解码）
-- native 快路径改为可选导入：无 `fla_hpcc` 扩展时恒走 Triton 回退，回退路径与
-  native 实现数值等价性已验证（bf16 噪声级一致）
+### Versions
 
-**不支持 / 已知限制**（逐项原因见 [AGENTS.md](AGENTS.md) 与 `mars/reports/` 清单）：
-- 厂商 native GDN 加速扩展（`fla_hpcc`）无源码、不可移植：以等价 Triton 路径覆盖；
-  bf16 GDN chunk（K=128/256）峰值性能低于 native 路径
-- KDA chunk 反向不可编译（hcTriton 工具链缺口，本树不可绕）；KDA 可用路径 =
-  fused_recurrent（前向）+ chunk 前向
-- `chunk_dplr_delta_rule` / `chunk_rwkv7` / `chunk_log_linear_attn`：hcTriton
-  编译器缺口（`hpcc.shfl.sync` 未注册 / `TritonGPUReduceDataDuplication` pass
-  失败）；前两族 recurrent 路径可用
-- `parallel_moba` / `deltaformer_attn`：依赖外部 flash-attn 包（调用契约不匹配 /
-  环境未安装），受阻于外部依赖
-- RWKV6/RWKV7 层实例化：平台 torch 构建缺 LAPACK（`torch.geqrf` 不可用）；
-  算子层不受影响
-- torch.compile 不可用（mars torch inductor 缺口）；`FLA_USE_CUDA_GRAPH` 未验证、
-  默认关闭
-- 未做真卡验证的面：`fla/ops/cp/` 多卡路径、conv 的 cp/cuda 子路径、tilelang
-  backend（详见 AGENTS.md）
-
-**分支与版本特性**：
-
-| 分支 | 版本 | 特性要点 |
+| Branch | Version | Highlights |
 |---|---|---|
-| `main` | 0.5.0 | 全量算子面 Triton 移植 + 真卡三轨道验证（oracle 对比/精度门/广谱探针） |
+| `main` | 0.5.0 | Full operator surface Triton port + three-track real-card verification (oracle comparison / precision gate / broad probe) + one-shot functional test suites |
 
-**测试覆盖**（2026-12-24 功能测试轮，真卡实测；只列涉及类别）：
+> Version lines and release identifiers are carried by tags and
+> [AGENTS.md](AGENTS.md); this section records upstream versions only (no SDK
+> version numbers appear in this README).
 
-| 覆盖类别 | 覆盖率 | 清单 |
+## 2. Features
+
+**Supported**:
+
+1. Full upstream operator surface (pure Triton, hcTriton JIT): chunk and
+   fused_recurrent paths of the gated delta rule (GDN), delta rule, simple_gla,
+   linear attention, KDA, RetNet and RWKV families (real-card probe sweep covers
+   the main families).
+2. Varlen paths, including the flashinfer-style `fi_chunk_gated_delta_rule`
+   varlen prefill API (its return-contract bug is fixed in this tree).
+3. `fla.layers` / `fla.models`: full-chain real-card E2E of the GDN model
+   passes (RMSNorm → short conv → chunk GDN → FusedRMSNormGated → GatedMLP →
+   output projection; the generation path includes KV-cache incremental
+   decoding).
+4. The native fast path is an optional import: without the `fla_hpcc` extension
+   everything runs on the Triton fallback, whose numerical equivalence to the
+   native implementation is verified (bf16 noise level).
+
+**Not supported / known limitations** (per-item reasons in [AGENTS.md](AGENTS.md)
+and the `mars/reports/` lists):
+
+1. The vendor native GDN acceleration extension (`fla_hpcc`) ships without
+   source and cannot be ported: it is covered by an equivalent Triton path;
+   peak performance of bf16 GDN chunk (K=128/256) is below the native path.
+2. KDA chunk backward does not compile (hcTriton toolchain gap, not workable
+   around in this tree); usable KDA paths = fused_recurrent (forward) + chunk
+   forward.
+3. `chunk_dplr_delta_rule` / `chunk_rwkv7` / `chunk_log_linear_attn`: hcTriton
+   compiler gaps (`hpcc.shfl.sync` unregistered / `TritonGPUReduceDataDuplication`
+   pass failure); the recurrent paths of the first two families are usable.
+4. `parallel_moba` / `deltaformer_attn`: depend on the external flash-attn
+   package (call-contract mismatch / not installed); blocked by external
+   dependencies, not by kernels in this tree.
+5. RWKV6/RWKV7 layer instantiation: the platform torch build lacks LAPACK
+   (`torch.geqrf` unavailable); the operator layer is unaffected.
+6. `torch.compile` unavailable (inductor gap); `FLA_USE_CUDA_GRAPH` unverified
+   and off by default.
+7. Surfaces not verified on real cards: the `fla/ops/cp/` multi-GPU path, the
+   conv cp/cuda sub-paths, and the tilelang backend (details in AGENTS.md).
+
+## 3. Capabilities
+
+Core capabilities and usage scenarios:
+
+1. Linear attention operator library for linear-attention model training and
+   inference: 40+ operator families with chunk (prefill) and fused_recurrent
+   (decode) paths, forward and backward.
+2. Drop-in PyTorch layers: 32 attention layers under `fla.layers` (GDN, delta
+   rule, GLA, KDA, RetNet, RWKV families and more).
+3. HuggingFace-style model implementations under `fla.models` (9 model
+   families), including full generation with KV-cache incremental decoding.
+4. Varlen (variable-length) prefill paths for batched serving workloads,
+   including the flashinfer-style GDN API.
+5. Pure Python + Triton distribution: buildable on any machine with setuptools;
+   all kernels JIT-compiled by hcTriton at runtime, no native extension.
+
+**Test coverage** (real-card measured; only categories this project covers):
+
+| Category | Coverage | List |
 |---|---|---|
-| 算子 | 29/32 族支持（90.6%）；聚焦套件 111 项通过 / 0 失败（另 1 预期失败=已知编译器缺口、6 编译器/硬件缺口、5 依赖/契约受阻） | [mars/reports/ops-coverage.md](mars/reports/ops-coverage.md) |
-| 函数 API | 253/255 符号（99.2%）；契约 255/255 全过，冒烟不支持 2 项（RWKV6/7 层初始化缺 LAPACK） | [mars/reports/api-coverage.md](mars/reports/api-coverage.md) |
+| Operators | 29/32 families supported (90.6%); focus suite 111 pass / 0 fail (plus 1 expected fail = known compiler gap, 6 compiler/hardware gaps, 5 dependency/contract blocks) | [mars/reports/ops-coverage.md](mars/reports/ops-coverage.md) |
+| Function API | 253/255 symbols (99.2%); contract 255/255 pass, 2 smoke-unsupported (RWKV6/7 layer init lacks LAPACK) | [mars/reports/api-coverage.md](mars/reports/api-coverage.md) |
 
-> 逐项数据与方法见 [AGENTS.md](AGENTS.md)；测试代码在 `mars/tests/`
-> （一键：`bash mars/tests/run_all.sh`）。
+> Per-item data and methods in [AGENTS.md](AGENTS.md); test code in `mars/tests/`
+> (one shot: `bash mars/tests/run_all.sh`).
 
-## 编译
+## 4. Prompts
 
-前置条件：纯 Python 包，无需 GPU/编译器（任何有 setuptools 的机器可构建）；
-运行需 torch + triton（hpcc 版）+ einops；完整环境见 AGENTS.md。
+Copy the prompt below to an AI agent (full version and constraints:
+[mars/PROMPT.md](mars/PROMPT.md)):
+
+```text
+Install and verify flash-linear-attention-mars on a Mars HTHPCC machine, step by
+step, reporting each step and stopping on failure:
+1. Check environment: ht-smi shows the GPU idle; /opt/hpcc present; HPCC_PATH exported;
+2. Fetch sources: git clone https://github.com/mzyuan-metax/flash-linear-attention-mars.git;
+3. Build: python3 setup.py bdist_wheel -d dist (pure Python wheel, no GPU needed);
+4. Install: isolated venv + pip install --no-index --no-deps <wheel>
+   (dependencies offline via mars/scripts/install_deps.sh);
+5. Verify: bash mars/tests/run_all.sh (numeric parity + API contract +
+   gating/fallback); re-check ht-smi for leftover processes afterwards.
+```
+
+## 5. Build
 
 ```bash
 python3 setup.py bdist_wheel -d dist
-# 可选：平台标签对齐目标机
+# optional: align the platform tag with the target machine
 python3 -m wheel tags --python-tag cp312 --abi-tag cp312 \
     --platform-tag linux_x86_64 dist/*-py3-none-any.whl
 ```
 
-完整构建环境、依赖与实机注意事项见 [AGENTS.md](AGENTS.md)。
+> Pure Python package: no GPU or compiler needed. Full build steps, environment
+> and notes: [mars/QUICK_START.md](mars/QUICK_START.md); dependencies: section 8.
 
-## 验证
+## 6. Verification
 
 ```bash
-# 一键功能测试（算子数值对拍 + API 契约/冒烟 + native 门控/Triton 回退；
-# HPCC_PATH 由脚本自动 export，先于 import torch）
+# one-shot functional tests (numeric parity + API contract + gating/fallback;
+# HPCC_PATH is auto-exported by the scripts before import torch)
 bash mars/tests/run_all.sh
-# 上游 pytest 矩阵（vs naive fp32 参考，逐文件超时隔离）
+# upstream pytest matrix (vs naive fp32 reference, per-file timeout isolation)
 bash mars/tests/run_upstream.sh
-# 12-19 批次三轨道脚本
+# three-track scripts of the 12-19 batch
 CUDA_VISIBLE_DEVICES=0 python tests/mars/grad_check_gdn.py bf16 fp16
 pytest tests/ops/test_gated_delta.py tests/ops/test_solve_tril.py tests/ops/test_utils.py -q
 python tests/models/test_modeling_gated_deltanet.py
 ```
 
-测试条件：Mars GPU 真卡；需 export `HPCC_PATH`；算子梯度/上游 pytest 子集/模型级
-E2E 全部通过，数值与参考实现在 bf16 噪声级内一致；需 einops（模型层另需
-transformers）；逐项测试数据在 [AGENTS.md](AGENTS.md)，覆盖率清单在
-`mars/reports/`。2026-12-24 功能测试轮：聚焦套件算子 111 通过 / API 37 通过 /
-门控 10 通过（含 STATIC_WARPS 修复后的最终 wheel）。
+> Detailed test conditions and usage: [mars/QUICK_START.md](mars/QUICK_START.md);
+> per-item lists: [mars/docs/](mars/docs/) and `mars/reports/`.
 
-## 运行
+## 7. Run (Demo)
 
-安装与运行环境建法（独立 venv 桥接 + SDK 环境变量）、厂商 oracle 对比流程见
-[AGENTS.md](AGENTS.md)；Demo 案例（GDN 算子 + 模型生成）见
-`mars/samples/gdn-demo/`；部署、Demo 与算子性能信息见 AGENTS.md 与
-`mars/QUICK_START.md`。
+```bash
+# Demo: GDN chunk operator forward + GatedDeltaNet model forward/generate
+CUDA_VISIBLE_DEVICES=0 python mars/samples/gdn-demo/gdn_demo.py
+```
 
-## Release 情况
+> Detailed run instructions (isolated venv bridging, SDK environment variables,
+> vendor oracle comparison flow): [mars/QUICK_START.md](mars/QUICK_START.md);
+> demo cases: [mars/samples/](mars/samples/).
 
-各版本以 tag 发布，预编译 wheel 见附件；见 [Releases](../../releases) 页。
-许可与引用：见 [LICENSE](LICENSE)（MIT）；若对您的研究有帮助，请引用原始工作。
+## 8. Requirements
+
+**Hardware**: Mars GPU (verified on real cards; single-card operation for
+operator-level verification).
+
+**Software floor**: HTHPCC SDK ≥ 3.10.2.6 (minimum compatibility constraint;
+the exact build version is recorded in [AGENTS.md](AGENTS.md)).
+
+**Key dependencies** (full exact versions in the dependency file; installation
+via `mars/scripts/install_deps.sh`):
+
+| Dependency | Version | Notes |
+|---|---|---|
+| torch (hcPyTorch) | 2.13.1 | runtime |
+| triton (hcTriton) | 3.6.0 | kernel JIT compilation |
+| einops | 0.8.2 | runtime |
+| numpy | 2.5.5 | runtime |
+| transformers | 5.22.2 | model-layer import chain only (not needed for op-level verification) |
+| pytest | 9.2.0 | tests |
+
+Dependency file: [mars/requirements.txt](mars/requirements.txt) (single source
+of truth, exact versions).
+
+## 9. Releases
+
+Each version is released as a tag with the prebuilt wheel attached; see the
+[Releases](../../releases) page. License and citation: see [LICENSE](LICENSE)
+(MIT); if this work helps your research, please cite the original work.
 
 ## Disclaimer / 免责声明
 
